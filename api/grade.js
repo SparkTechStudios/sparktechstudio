@@ -54,7 +54,37 @@ const tags = (html, name) => [...html.matchAll(new RegExp(`<${name}\\b([^>]*)>`,
 const blocks = (html, name) => [...html.matchAll(new RegExp(`<${name}\\b([^>]*)>([\\s\\S]*?)</${name}>`, 'gi'))].map(m => ({ a: attrs(m[1]), inner: m[2] }))
 
 const CTA = /\b(contact|book|call|schedule|appointment|reserve|quote|estimate|get started|get in touch|sign up|buy|order|shop|donate|subscribe|start|try|demo|apply|request|join)\b/i
+// A phone number that is only written out. It counts when nothing on the page raises a doubt, and otherwise changes nothing
+const NUMBER = /(?<![\d.+/-])(?:\+?1[\s.-]?)?\(?(?!555)[2-9]\d\d\)?[\s./·•–-]{0,3}[2-9]\d\d[\s.·•–-]{0,3}\d{4}(?![\d-]|\.\d)/g
+const LABEL = /(?:^|[^\w-])(?:(?:tele)?phone(?: number)?|tel|call us)(?: (?:at|on|now|today)){0,2}\s*[:.–-]?\s*$/i
+const OTHERS = /\b(?:carriers?|couriers?|ups|usps|fedex|dhl|post office|manufacturers?|makers?|suppliers?|vendors?|distributors?|support|help ?(?:desk|line)|hotline|customer (?:care|service)|former(?:ly)?|previous|no longer|disconnected|old (?:phone|number)|(?:site|website|designed|powered) by|(?:delivery|shipping|warranty|parts?|returns?) (?:help|problems?|issues?|questions?|claims?|company|partner|numbers?))\b/i
+const UNSEEN = /(?<![\w-])(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?![.\d]))|line-through|:\s*-\d{3}/i
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
+
+// Is the shop's own number written on the page? Only if it is the page's one number, it is labeled as a phone, no word
+// on the page points to somebody else, and nothing around it could be hidden or crossed out by the page itself
+function writtenNumber(body, visible, html) {
+  const found = [...visible.matchAll(NUMBER)], last = found[0]?.[0].slice(-4)
+  if (new Set(found.map(m => m[0].replace(/\D/g, '').slice(-10))).size !== 1 || OTHERS.test(visible)) return false
+  if (!found.some(m => LABEL.test(visible.slice(Math.max(0, m.index - 60), m.index)))) return false
+  // The names in each style rule that hides something. The rule may reach the number if all of them stand in the tags around it
+  const css = blocks(html, 'style').map(b => b.inner.replace(/\/\*[\s\S]*?\*\//g, '')).join('}').toLowerCase()
+  const rules = css.split('}').map(r => r.split('{')).filter(r => UNSEEN.test(r.at(-1))).flatMap(r => (r.at(-2) || '').split(';').pop().replace(/:(?!is|where)[\w-]+\([^)]*\)/g, '').split(','))
+    .filter(r => !/:(?:before|after)/.test(r)).map(r => r.split(/[+~](?!=)/).pop().replace(/::?[a-z][\w-]*/g, '').match(/[\w-]+/g) || [])
+  const open = [{ part: (html.match(/<(?:html|body)\b[^>]*>/gi) || []).join('').toLowerCase() }]
+  let checked = 0
+  for (const [part, end, name] of body.toLowerCase().matchAll(/<(\/?)([a-z][\w-]*)(?:"[^"]*"|'[^']*'|[^>"'])*>|[^<]+|</g)) {
+    if (part === '<') return false // a tag that can't be read
+    const at = end ? open.findLastIndex(o => o.name === name) : -1
+    if (at > 0) open.length = at
+    else if (name && !end && !/^(?:br|hr|img|input|wbr)$/.test(name) && open.push({ name, part }) > 500) return false
+    if (name || !part.includes(last)) continue
+    const around = open.map(o => o.part).join('')
+    // Too much to look through is a doubt too
+    if (++checked > 5 || around.length > 20000 || UNSEEN.test(around) || /hidden|d-none|<(?:s|del|strike|details|dialog)\b/.test(around) || rules.some(r => r.every(n => around.includes(n)))) return false
+  }
+  return checked > 0
+}
 
 async function checkLinks(html, base) {
   const seen = new Set()
@@ -119,16 +149,54 @@ async function checkAi(base) {
   return [aiCheck, llmsCheck]
 }
 
+// Signs that an address no longer shows a shop's own page. Each one is something a working shop's page doesn't have:
+// a wrong "this isn't a shop" is worse than scoring a parked page.
+// People who help with addresses use the words of a sale notice too, so it counts only as all a page says
+const FOR_SALE = /^(?:this domain(?: name)? (?:is|may be) for sale[.!]?|coming soon\b.*\bare you the owner of this domain\?.*\bparked at porkbun)$/i
+// or as a heading over a form, on a short page that names no other address
+const OFFER = /^domain name for sale(?: \/ lease)? - please fill out the form below\.?$/i
+// A sale notice that a script lays over the old shop's page: it links to the listing of exactly the address it runs on
+const LISTING = /\b(\w{1,40}) = \(location\.hostname \|\| "[^"]*"\)\.replace\(\/\^www\\\.\/i, ""\);[\s\S]{0,20000}"https:\/\/marketplace\.serpnames\.com\/domain\/"\s*\+\s*\1;/
+// An empty page that sends every visitor on to an address only parking companies use. A link or button to one is no sign
+const PARKING = /<script>window\.onload=function\(\)\{window\.location\.href="\/lander"\}<\/script>/i
+const sentTo = html => tags(html, 'meta').filter(m => /^refresh$/i.test(m['http-equiv'] || '')).map(m => (m.content || '').match(/^\s*\d\s*[;,]\s*url\s*=(.*)/i)?.[1]).filter(Boolean)
+const BETTING = /\b(?:gacor|togel|slot88|leyu\.com)\b/i
+const BETTING_ID = /\b(?:gacor|togel|slot online|situs slot|maxwin|jackpot)\b/gi // counted only on a page that says it is in Indonesian
+
+function notAShop(html, visible, words) {
+  const says = name => blocks(html, name).some(b => OFFER.test(text(b.inner)))
+  if (words < 100 && FOR_SALE.test(visible)) return true
+  if (words < 100 && /<input\b/i.test(html) && !/[a-z\d]\.[a-z]{2}/i.test(visible) && ['h1', 'h2', 'h3', 'h4'].some(says) && !says('a')) return true
+  if (blocks(html, 'script').some(s => LISTING.test(s.inner))) return true
+  if (words < 10 && (PARKING.test(html) || sentTo(html).some(u => /[?&]tr_uuid=/i.test(u)))) return true
+  const title = text(blocks(html, 'title')[0]?.inner)
+  const indonesian = /^id\b/i.test(tags(html, 'html')[0]?.lang || '')
+  return BETTING.test(title) || (indonesian && (visible.match(BETTING_ID) || []).length >= 3)
+}
+
 async function gradePage(input) {
   let url, res, httpsWorks = true
   try { ({ res, url } = await safeFetch(`https://${input}`)) } catch (err) {
     if (err.message === 'blocked') throw err
     httpsWorks = false
-    ;({ res, url } = await safeFetch(`http://${input}`))
+    try { ({ res, url } = await safeFetch(`http://${input}`)) } catch (again) {
+      // A connection cut off on purpose, either time, is a host turning us away, not an address that doesn't answer
+      if (again.message === 'blocked' || again.code === 'ECONNRESET') throw again
+      if (err.code === 'ECONNRESET') throw err
+      // Some sites only answer with www, or only without it. Try the other one once, and only its homepage: it may
+      // belong to somebody else, who shouldn't see the rest of what the visitor typed
+      const host = input.split(/[/?]/)[0], other = host.startsWith('www.') ? host.slice(4) : `www.${host}`
+      ;({ res, url } = await safeFetch(`https://${other}`, { timeout: 7000 }).catch(() => { throw again }))
+      httpsWorks = true
+    }
   }
   if (res.status >= 400) { res.body?.cancel().catch(() => {}); throw new Error(`status ${res.status}`) }
   const html = (await readText(res)).replace(/<!--[\s\S]*?-->/g, '')
   if (!/<html|<body|<head/i.test(html)) throw new Error('not a web page')
+  const body = (blocks(html, 'body')[0]?.inner ?? html).replace(/<(script|style|svg|noscript|template)\b[\s\S]*?<\/\1>/gi, ' ')
+  const visible = text(body)
+  const words = visible.split(' ').filter(w => /[a-z]/i.test(w)).length
+  if (notAShop(html, visible, words)) throw new Error('not a shop page')
 
   const out = []
   const add = (id, earned, title, fix = '', detail = '') => out.push({ id, earned, title, fix, detail })
@@ -145,7 +213,9 @@ async function gradePage(input) {
 
   // Mobile: the viewport tag phones need to size the page
   const viewport = tags(html, 'meta').find(m => (m.name || '').toLowerCase() === 'viewport')?.content || ''
-  if (!/width\s*=\s*device-width/i.test(viewport)) add('mobile', 0, 'Your site is not set up for phones', 'The page is missing the setting that tells a phone to fit it to the screen, so visitors see a tiny desktop page. Add a viewport tag, or move to a mobile-ready theme.')
+  // A starting zoom of 1 alone fits the page to the phone too, unless a fixed width is set beside it
+  const fits = /width\s*=\s*device-width/i.test(viewport) || (/initial-scale\s*=\s*1(?:\.0*)?(?![\d.])/i.test(viewport) && !/\bwidth\s*=\s*\d/i.test(viewport))
+  if (!fits) add('mobile', 0, 'Your site is not set up for phones', 'The page is missing the setting that tells a phone to fit it to the screen, so visitors see a tiny desktop page. Add a viewport tag, or move to a mobile-ready theme.')
   else if (/user-scalable\s*=\s*(no|0)|maximum-scale\s*=\s*1(\.0)?\b/i.test(viewport)) add('mobile', 0.7, 'Visitors cannot zoom in on a phone', 'Your page blocks pinch to zoom, which makes small text hard to read. Remove the zoom limit from the viewport tag.')
   else add('mobile', 1, 'Your site is set up for phones')
 
@@ -171,7 +241,8 @@ async function gradePage(input) {
 
   // Image alt text. An empty alt="" is a valid way to mark decoration, so only a missing attribute counts.
   // Tracking pixels live in <noscript> and are not pictures, so they are left out
-  const imgs = tags(html.replace(/<noscript[\s\S]*?<\/noscript>/gi, ''), 'img')
+  const scripted = html.replace(/<noscript[\s\S]*?<\/noscript>/gi, '')
+  const imgs = tags(scripted, 'img')
   const missing = imgs.filter(i => !('alt' in i))
   if (!imgs.length || !missing.length) add('alt', 1, imgs.length ? 'Every image has a description' : 'No images to describe')
   else add('alt', 1 - missing.length / imgs.length, `${missing.length} of ${plural(imgs.length, 'image')} ${missing.length === 1 ? 'has' : 'have'} no description`, 'Image descriptions (alt text) are how Google and screen readers know what a picture shows. Add a short description to each one.', missing.slice(0, 10).map(i => i.src || i['data-src'] || '').filter(Boolean).join('\n'))
@@ -213,8 +284,6 @@ async function gradePage(input) {
 
   // AEO: is there real text in the page itself? Most AI crawlers do not run JavaScript, so a page that only fills in
   // after scripts run looks empty to them.
-  const body = blocks(html, 'body')[0]?.inner ?? html
-  const words = text(body.replace(/<(script|style|svg|noscript|template)\b[\s\S]*?<\/\1>/gi, ' ')).split(' ').filter(w => /[a-z]/i.test(w)).length
   if (words >= 150) add('text', 1, 'AI tools can read your page without running scripts', '', `${words} words in the page itself`)
   else if (words >= 50) add('text', 0.5, 'Most of your page needs JavaScript to appear', `Only ${words} words are in the page before scripts run, and most AI crawlers do not run scripts. Render your main content on the server, or prerender it, so AI tools can read what you do.`, `${words} words`)
   else add('text', 0, 'AI tools see an almost empty page', `There are only ${words} words in the page before JavaScript runs. Most AI crawlers do not run JavaScript, so to them your site says nothing. Render or prerender the main content.`, `${words} words`)
@@ -237,12 +306,25 @@ async function gradePage(input) {
 
   // Contact or call to action
   const anchors = blocks(html, 'a')
-  const hasDirect = anchors.some(a => /^(tel:|mailto:|sms:)/i.test(a.a.href || ''))
+  // Cloudflare hides an email link behind its own
+  const hasDirect = anchors.some(a => /^(tel:|mailto:|sms:|\/cdn-cgi\/l\/email-protection#[0-9a-f]{14})/i.test(a.a.href || ''))
   const hasForm = /<form\b/i.test(html)
   const hasWords = [...anchors, ...blocks(html, 'button')].some(b => CTA.test(text(b.inner)) || CTA.test(b.a['aria-label'] || ''))
+  // The number in the business's own record: the one that names exactly this page as its address, not a branch or a maker
+  const listed = () => {
+    const bare = u => { try { return new URL(u, url).href.replace(/^https?:\/\/(www\.)?/, '') } catch { return '' } }
+    const own = nodes.filter(n => n.url && n.name && bare(n.url) === bare(url) && [n['@type']].flat().some(t => ENTITY.test(String(t))))
+    return own.every(n => n.name === own[0].name) && own.map(n => String(n.telephone || '').replace(/^tel:/i, '').trim()).find(n => n.match(NUMBER)?.[0] === n)
+  }
+  const number = !hasDirect && !hasForm && !hasWords && (writtenNumber(body, visible, html) || listed())
+  // Still waiting for a frame, a forward or scripts to fill it: what a visitor ends up seeing can't be judged from here
+  const waiting = /<frame\b/i.test(scripted) ||
+    (words < 50 && sentTo(scripted).length > 0) ||
+    (/^(?:loading\W*)?$/i.test(visible) && !imgs.length && (/<iframe\b/i.test(scripted) || blocks(scripted, 'script').some(b => !/json/i.test(b.a.type || ''))))
   if ((hasDirect || hasForm) && hasWords) add('cta', 1, 'Visitors have a clear way to reach you')
-  else if (hasDirect || hasForm || hasWords) add('cta', 0.6, 'Your next step could be clearer', hasWords ? 'There is a button, but no phone number, email or form on the homepage. Add a direct way to reach you.' : 'There is a way to reach you, but no button that says what to do next. Add one clear button, like "Book a call" or "Get a quote", near the top.')
-  else add('cta', 0, 'There is no clear way to contact you', 'A visitor who is ready to buy has nowhere to go. Add one clear button near the top, plus a phone number, an email or a form.')
+  else if (hasDirect || hasForm || hasWords || number) add('cta', 0.6, 'Your next step could be clearer', hasWords ? 'There is a button, but we found no phone link, email link or form in the page before its scripts run. If yours has none, add a direct way to reach you.' : 'There is a way to reach you, but no button that says what to do next. Add one clear button, like "Book a call" or "Get a quote", near the top.')
+  else if (waiting) add('cta', null, 'We could not judge how visitors contact you, because the page we got was still empty or sent us on')
+  else add('cta', 0, 'We found no clear way to contact you', 'A visitor who is ready to buy needs one clear button near the top, plus a phone number, an email or a form. If your number is only in a picture or plain text, make it a link.')
 
   return { url: url.href, checks: out }
 }
@@ -276,9 +358,11 @@ export default async function handler(req, res) {
   } catch (err) {
     const msg = String(err?.message || err)
     // Only the kind of failure is logged, never the address: network errors name the site they couldn't reach (/privacy)
-    console.error('grade failed:', /^(blocked|not a web page|status \d+)$/.test(msg) ? msg : err?.cause?.code || err?.code || 'unreachable')
+    console.error('grade failed:', /^(blocked|not a web page|not a shop page|status \d+)$/.test(msg) ? msg : err?.cause?.code || err?.code || 'unreachable')
     if (msg === 'blocked') return res.status(400).json({ ok: false, error: 'We can only grade public websites.' })
+    if (/^status (401|403|406|429)$/.test(msg) || err?.code === 'ECONNRESET') return res.status(422).json({ ok: false, error: 'That website’s host turned our checker away, so we can’t give it a score. It may still open fine for visitors.' })
     if (/^status /.test(msg)) return res.status(422).json({ ok: false, error: `That site answered with an error (${msg.slice(7)}). Check the address and try again.` })
+    if (msg === 'not a shop page') return res.status(422).json({ ok: false, error: 'This doesn’t look like a shop’s page, so we gave it no score. The address may be parked, for sale or taken over.' })
     if (msg === 'not a web page') return res.status(422).json({ ok: false, error: 'That address did not return a web page.' })
     return res.status(422).json({ ok: false, error: 'We could not reach that site. Check the address and try again.' })
   }
