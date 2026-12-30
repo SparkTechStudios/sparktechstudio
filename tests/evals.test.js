@@ -85,4 +85,8 @@ test('the whole command gives a score, and none when the AI can’t be asked', t
     assert.deepEqual([none.status, none.score], [1, null])
     assert.match(none.stderr, /No score\./)
   }
+
+  // A question that may have been answered, and charged, is never sent again. One that was turned down is.
+  for (const mode of ['lost', '500', '504']) assert.equal(run(mode).score, null, `${mode} was sent again`)
+  for (const mode of ['429', '529']) assert.equal(run(mode).score?.of, cases.length, `${mode} was not sent again`)
 })

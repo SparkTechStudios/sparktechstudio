@@ -28,7 +28,6 @@ export function claude(key) {
     if (extra) throw new Error(`api/chat.js now sets ${extra}, and evals/assistant/claude.js does not pass that on`)
 
     const { prompt, maxOutputTokens, abortSignal } = options
-    const about = { url: API, requestBodyValues: {} }
     const res = await fetch(API, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2026-10-21' },
@@ -39,13 +38,12 @@ export function claude(key) {
         messages: prompt.filter(m => m.role !== 'system').map(m => ({ role: m.role, content: words(m) })),
       }),
       signal: abortSignal,
-    }).catch(cause => {
-      if (cause.name !== 'TypeError') throw cause // too slow: api/chat.js stopped waiting
-      throw new APICallError({ ...about, message: 'Anthropic could not be reached', cause, isRetryable: true })
     })
     const got = await res.json().catch(() => ({}))
-    // The library tries again by itself when Anthropic is busy, as it does on the live site
-    if (!res.ok) throw new APICallError({ ...about, message: `Anthropic said ${res.status}: ${got.error?.message ?? 'no reason'}`, statusCode: res.status, responseHeaders: Object.fromEntries(res.headers) })
+    // The library sends a question again only when Anthropic turned it down for being busy (429, 529). After a lost connection or
+    // any other error it may have been answered and charged already, so the run stops there and no question is paid for twice.
+    const isRetryable = res.status === 429 || res.status === 529
+    if (!res.ok) throw new APICallError({ url: API, requestBodyValues: {}, isRetryable, message: `Anthropic said ${res.status}: ${got.error?.message ?? 'no reason'}`, statusCode: res.status, responseHeaders: Object.fromEntries(res.headers) })
 
     const { input_tokens: read, output_tokens: wrote } = got.usage
     log.replies += 1
